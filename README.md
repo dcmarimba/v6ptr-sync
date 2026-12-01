@@ -57,12 +57,31 @@ refuses the change if reality has diverged from the tool's model:
 | reap      | `prereq yxrrset <name> PTR <prev>` | only if still exactly what we set |
 
 Any refused prerequisite → the tool **relinquishes** the record (drops it from
-the ledger, leaves the zone alone) rather than fighting another writer. If the
+the ledger, leaves the zone alone) rather than fighting another writer. Any
+*other* update failure (timeout, server unreachable, TSIG error) says nothing
+about the record, so it is **deferred**: the ledger keeps it and the next run
+retries, still guarded. If the
 ledger is lost, records carrying our marker are safely **re-adopted** from the
 zone; records without it are never claimed.
 
 Consequence: the tool cannot clobber a record it didn't create, even on first
 run or after total state loss.
+
+### When name lookups fail
+
+"This address has no name" and "the resolver didn't answer" are treated
+differently. If any lookup fails, or devices were seen and not one of them
+resolved, the run's view is incomplete, so the tool:
+
+- logs a `WARNING` (`LOOKUPS FAILED … deletions paused this run`);
+- **skips every deletion** for that run (adds and renames it is sure of go
+  ahead);
+- counts devices it saw but couldn't name as still present, so a long outage
+  doesn't expire them all the moment lookups recover.
+
+Deletions resume on the next clean run. One address whose lookup *always*
+fails therefore pauses deletions indefinitely; the hourly warning is the cue,
+and a dry run names the address and the error.
 
 ## How it works (data flow)
 
@@ -168,7 +187,7 @@ ledger; subsequent runs short-circuit known records and are fast.
 - **Scheduling:** on Check Point Gaia it runs hourly from cron (added via
   clish `add cron job`, since Gaia regenerates the crontab). Gaia cron sets
   `MAILTO=""`, so pass `--log PATH` or the per-op `CREATED` / `REAPED` /
-  `RELINQUISHED` lines and any failure are lost. An existing job's command
+  `RELINQUISHED` / `DEFERRED` lines and any failure are lost. An existing job's command
   can be changed in place with clish `set cron job <name> command "..."`.
   A systemd oneshot + timer is still planned for non-Gaia hosts — see
   §"Roadmap".
@@ -179,6 +198,10 @@ ledger; subsequent runs short-circuit known records and are fast.
   addresses accumulated in the zone. The fixed version reads such a file as
   empty once, re-adopts what it currently sees, and persists correctly from
   then on. Marked records already stranded by the bug need a one-off cleanup.
+
+- **Known limit:** if a create reaches BIND but its reply is lost, the record
+  is re-adopted from its marker when the address is next seen. If it never is,
+  that record stays in the zone.
 
 ## Roadmap / not-yet-done
 

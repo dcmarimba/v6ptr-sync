@@ -27,6 +27,8 @@ whose current content the tool cannot account for as its own prior write.**
 - reap → `prereq yxrrset <name> PTR <prev_name>`
 - A failed prerequisite means reality diverged → **relinquish** (drop from
   ledger, leave the zone untouched). Never "force" past a failed prereq.
+- ONLY a refused prerequisite is divergence. Timeouts, TSIG errors and other
+  rcodes are deferred: keep the ledger entry and retry next run.
 - Do not batch ops in a way that loses per-op prerequisite outcomes.
 
 ## Pre-existing records are sacrosanct
@@ -41,6 +43,8 @@ whose current content the tool cannot account for as its own prior write.**
 
 - Dry-run is the DEFAULT. Only `--apply` may write to DNS or the ledger.
 - The ledger is written atomically (temp file + `os.replace`). Keep it so.
+- A failed name lookup is not "no PTR". Any failed lookup suppresses every reap
+  that run; never infer absence from a partial view.
 - State-file loss must never cause harm: unknown-but-marked records re-adopt;
   unknown-and-unmarked records are left alone. Losing the marker `id` (in
   config) reverts to do-no-harm orphaning, never a clobber.

@@ -197,10 +197,13 @@ print("atomic state write: OK  (mkdir + atomic replace)")
 # to save_state_atomic, which the unit-level round-trip above never exercised.
 import io, sys, types, contextlib
 
-def run_apply(ini, v6_text, now, zone_calls, nsupdates, extra_args=()):
+def run_apply(ini, v6_text, now, zone_calls, nsupdates, extra_args=(),
+              resolver=None, nsupdate=(0, "")):
     """Run main() with --apply against stubbed neighbour tables, resolver,
     zone reader and nsupdate. Side effects: appends every zone read to
-    zone_calls and every nsupdate script to nsupdates."""
+    zone_calls and every nsupdate script to nsupdates. resolver overrides the
+    v4->name stub; nsupdate is the (returncode, stderr) every update gets.
+    Returns what main() wrote to stderr."""
     def zone_reader_factory(cfg, dig_bin):
         def read(gua):
             zone_calls.append(gua)
@@ -208,20 +211,22 @@ def run_apply(ini, v6_text, now, zone_calls, nsupdates, extra_args=()):
         return read
     def fake_run(args, input=None, **kw):
         nsupdates.append(input)
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=nsupdate[0], stdout="",
+                                     stderr=nsupdate[1])
     saved = (v.run_ip_neigh, v.resolve_binary, v.reverse_resolve_system,
              v.make_zone_reader, v.subprocess.run, v.time.time, sys.argv)
     v.run_ip_neigh = lambda ip_bin, fam: v6_text if fam == "-6" else V4
     v.resolve_binary = lambda name: "/stub/" + name
-    v.reverse_resolve_system = lambda ip: {"192.168.10.100": "laptop-1.example.com",
-                                           "192.168.10.200": "phone-2.example.com"}.get(ip)
+    v.reverse_resolve_system = resolver or (lambda ip: {"192.168.10.100": "laptop-1.example.com",
+                                           "192.168.10.200": "phone-2.example.com"}.get(ip))
     v.make_zone_reader = zone_reader_factory
     v.subprocess.run = fake_run
     v.time.time = lambda: now
     sys.argv = ["v6ptr-sync.py", "-c", ini, "--apply", *extra_args]
     try:
-        with contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
             v.main()
+        return err.getvalue()
     finally:
         (v.run_ip_neigh, v.resolve_binary, v.reverse_resolve_system,
          v.make_zone_reader, v.subprocess.run, v.time.time, sys.argv) = saved
@@ -292,5 +297,136 @@ with tempfile.TemporaryDirectory() as d:
         v.setup_logging(None, 0, 0)  # release the file handle
     assert "ERROR   config file not readable" in open(lp).read().splitlines()[-1]
 print("--log: OK  (timestamped lines; rotates at max_bytes keeping N; fatal errors logged, rc 1)")
+
+# --- resolvers: "no PTR" is an answer, anything else is a failed lookup ---
+import socket as _socket
+def outcome(fn):
+    """Return fn()'s value, or the string 'FAILED' if it raised LookupFailed."""
+    try:
+        return fn()
+    except v.LookupFailed:
+        return "FAILED"
+
+def raiser(exc):
+    """Build a gethostbyaddr stand-in that always raises exc."""
+    def f(ip):
+        raise exc
+    return f
+
+saved = v.socket.gethostbyaddr
+try:
+    for exc, want in ((_socket.herror(1, "Unknown host"), None),
+                      (_socket.herror(4, "No address"), None),
+                      (_socket.herror(2, "Host name lookup failure"), "FAILED"),
+                      (_socket.herror(3, "Unknown server error"), "FAILED"),
+                      (_socket.gaierror(-3, "Temporary failure"), "FAILED"),
+                      (TimeoutError("timed out"), "FAILED")):
+        v.socket.gethostbyaddr = raiser(exc)
+        assert outcome(lambda: v.reverse_resolve_system("192.0.2.1")) == want, exc
+finally:
+    v.socket.gethostbyaddr = saved
+
+HDR = ";; ->>HEADER<<- opcode: QUERY, status: %s, id: 1\n"
+ANS = "1.2.0.192.in-addr.arpa.\t300\tIN\tPTR\thost.example.com.\n"
+saved = v.subprocess.run
+try:
+    for rc, out, want in ((0, HDR % "NOERROR" + ANS, "host.example.com"),
+                          (0, HDR % "NOERROR", None),
+                          (0, HDR % "NXDOMAIN", None),
+                          (0, HDR % "SERVFAIL", "FAILED"),
+                          (9, ";; connection timed out", "FAILED")):
+        v.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+            returncode=rc, stdout=out, stderr="")
+        assert outcome(lambda: v.reverse_resolve_dig("192.0.2.1", "dig")) == want, out
+finally:
+    v.subprocess.run = saved
+print("resolver outcomes: OK  (no-PTR vs failed lookup, system and dig)")
+
+# --- failed lookups: warn, pause reaps, keep seen devices alive ---
+def all_fail(ip):
+    """Resolver that is down."""
+    raise v.LookupFailed("Host name lookup failure")
+
+def one_fails(ip):
+    """Resolver that fails for one device and answers for the rest."""
+    if ip == "192.168.10.200":
+        raise v.LookupFailed("Host name lookup failure")
+    return "laptop-1.example.com" if ip == "192.168.10.100" else None
+
+DAY = 86400
+GONE = "2a00:1450:4009:1::dead"
+with tempfile.TemporaryDirectory() as d:
+    ini = os.path.join(d, "t.ini"); sp = os.path.join(d, "state.json")
+    open(ini, "w").write(f"[dns]\nserver = 127.0.0.1\n[correlation]\n"
+                         f"scopes = gua\ngrace_days = 14\n[state]\npath = {sp}\n")
+    t0 = 1_700_000_000.0
+    run_apply(ini, V6, t0, [], [])
+    base = json.load(open(sp))
+    base["records"][GONE] = {"ptr": "x.ip6.arpa", "name": "old.example.com",
+                             "first_seen": t0, "last_seen": t0}
+    seen = set(base["records"]) - {GONE}
+
+    for label, res in (("all fail", all_fail), ("one fails", one_fails),
+                       ("all NXDOMAIN", lambda ip: None)):
+        json.dump(base, open(sp, "w")); ns = []
+        err = run_apply(ini, V6, t0 + 15 * DAY, [], ns, resolver=res)
+        st2 = json.load(open(sp))["records"]
+        assert ns == [], (label, ns)               # nothing deleted or written
+        assert set(st2) == set(base["records"]), label
+        assert all(st2[g]["last_seen"] == t0 + 15 * DAY for g in seen), label
+        assert st2[GONE]["last_seen"] == t0, label  # absent: clock not reset
+        assert "LOOKUPS FAILED" in err and "deletions paused" in err, (label, err)
+
+    # lookups recover: reaping resumes, and only the truly absent record goes
+    json.dump(base, open(sp, "w"))
+    run_apply(ini, V6, t0 + 15 * DAY, [], [], resolver=all_fail)
+    ns = []
+    err = run_apply(ini, V6, t0 + 15 * DAY + 3600, [], ns)
+    assert len(ns) == 1 and "x.ip6.arpa" in ns[0] and "update delete" in ns[0], ns
+    assert set(json.load(open(sp))["records"]) == seen
+    assert "LOOKUPS FAILED" not in err and "paused" not in err
+
+    # a device with no PTR alongside ones that resolve is ordinary, not an outage
+    json.dump(base, open(sp, "w")); ns = []
+    err = run_apply(ini, V6, t0 + 15 * DAY, [], ns, resolver=lambda ip:
+                    "laptop-1.example.com" if ip == "192.168.10.100" else None)
+    assert any("x.ip6.arpa" in n for n in ns) and "LOOKUPS FAILED" not in err
+print("failed lookups: OK  (warn; reaps paused; seen records kept; resumes after)")
+
+# --- update failures: only a refused prerequisite relinquishes ---
+for text, refused in (("update failed: NXRRSET\n", True),
+                      ("update failed: YXRRSET\n", True),
+                      ("update failed: SERVFAIL\n", False),
+                      ("update failed: REFUSED\n", False),
+                      ("update failed: NOTAUTH(BADKEY)\n", False),
+                      ("specified zone 'x' does not exist (NXDOMAIN)\n", False),
+                      ("; Communication with 127.0.0.1#53 failed: timed out\n", False),
+                      ("", False)):
+    assert v.prereq_refused(text) is refused, text
+
+def op_of(kind):
+    """A minimal op of the given kind against ledger record 'g'."""
+    return {"kind": kind, "gua": "g", "ptr": "g.ip6.arpa", "name": "new.example.com",
+            "prev_name": "old.example.com", "mac": "m"}
+
+acfg = {"server": "127.0.0.1", "zone": "", "ttl": 300}
+saved = v.subprocess.run
+try:
+    for stderr, kept in (("update failed: NXRRSET", False), ("timed out", True)):
+        v.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+            returncode=2, stdout="", stderr=stderr)
+        for kind in ("overwrite", "reap"):
+            recs = {"g": {"ptr": "g.ip6.arpa", "name": "old.example.com", "last_seen": 1}}
+            ok_, rel, dfr = v.apply_ops([op_of(kind)], recs, acfg, "nsupdate", None)
+            assert not ok_ and ("g" in recs) is kept, (kind, stderr)
+            assert (len(rel), len(dfr)) == ((0, 1) if kept else (1, 0)), (kind, stderr)
+            if kept:  # still modelled as what we last know we wrote
+                assert recs["g"]["name"] == "old.example.com"
+        recs = {}  # an unconfirmed create never mints ownership
+        v.apply_ops([op_of("create")], recs, acfg, "nsupdate", None)
+        assert recs == {}
+finally:
+    v.subprocess.run = saved
+print("update failures: OK  (refused prereq relinquishes; anything else defers)")
 
 print("\nALL TESTS PASSED")

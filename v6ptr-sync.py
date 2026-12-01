@@ -34,6 +34,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -59,7 +60,7 @@ USABLE_STATES = {"REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT", "NOARP"}
 MARKER_SENTINEL = "v6ptr-sync1"
 
 # Bumped when behaviour changes meaningfully; shown in the dry-run debug header.
-VERSION = "1.1"
+VERSION = "1.2"
 
 # Explicit candidate dirs, searched after shutil.which(), because a cron/
 # scheduler PATH on Gaia rarely matches the interactive expert shell.
@@ -261,20 +262,51 @@ def build_arp_map(v4_entries):
     return m
 
 
+class LookupFailed(Exception):
+    """The resolver could not answer, as opposed to answering 'no PTR'."""
+
+
+# h_errno values that are definitive answers: HOST_NOT_FOUND and NO_DATA.
+# Everything else (TRY_AGAIN, NO_RECOVERY, internal) means we don't know.
+H_ERRNO_NO_PTR = (1, 4)
+
+
 def reverse_resolve_system(ipv4):
+    """Reverse-resolve via the system resolver.
+
+    Args:
+        ipv4: address string.
+    Returns the hostname, or None if the resolver says there is no PTR.
+    Raises LookupFailed if the resolver could not answer (timeout, SERVFAIL).
+    """
     try:
         return socket.gethostbyaddr(ipv4)[0]
-    except (socket.herror, socket.gaierror):
-        return None
+    except socket.herror as e:
+        if e.errno in H_ERRNO_NO_PTR:
+            return None
+        raise LookupFailed(str(e)) from e
+    except OSError as e:
+        raise LookupFailed(str(e)) from e
 
 
 def reverse_resolve_dig(ipv4, dig_bin):
-    r = subprocess.run([dig_bin, "+short", "-x", ipv4],
+    """Reverse-resolve via dig. Same contract as reverse_resolve_system().
+
+    Not +short: that prints nothing for both SERVFAIL and 'no PTR', so the
+    two can't be told apart.
+    """
+    r = subprocess.run([dig_bin, "+noall", "+comments", "+answer", "-x", ipv4],
                        capture_output=True, text=True)
-    if r.returncode != 0:
-        return None
-    name = r.stdout.strip().splitlines()
-    return name[0].rstrip(".") if name else None
+    status = re.search(r"status: (\w+)", r.stdout)
+    if r.returncode != 0 or not status \
+            or status.group(1) not in ("NOERROR", "NXDOMAIN"):
+        raise LookupFailed(status.group(1) if status
+                           else f"dig rc={r.returncode}")
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) == 5 and f[3] == "PTR":
+            return f[4].rstrip(".")
+    return None
 
 
 def correlate(v6_entries, arp_map, cfg, resolver):
@@ -283,12 +315,14 @@ def correlate(v6_entries, arp_map, cfg, resolver):
     observed: {gua_str: {'name': fqdn_no_dot, 'mac': mac, 'v4': ipv4}}
               One MAC may yield many GUAs; all borrow the same v4-derived name.
     unmapped: list of {gua, mac, dev, reason} for in-scope GUAs the tool saw
-              but could not turn into a record — purely diagnostic, used only
-              by the dry-run debug output.
+              but could not turn into a record. Entries with 'unresolved' True
+              were seen but their name lookup failed (see find_unresolved);
+              the rest are purely diagnostic.
     """
     observed, unmapped = {}, []
     exclude_nets = cfg.get("exclude_nets", [])
     cache = {}  # ipv4 -> name, avoid repeat lookups for multi-addr devices
+    errors = {}  # ipv4 -> why its lookup failed; also stops repeat timeouts
     for e in v6_entries:
         if not e["mac"] or e["state"] not in USABLE_STATES:
             continue  # no lladdr / unusable NUD state — not an addressable host
@@ -312,11 +346,21 @@ def correlate(v6_entries, arp_map, cfg, resolver):
                              "reason": "no IPv4 ARP entry for this MAC "
                                        "(no v4 name to borrow)"})
             continue
-        if ipv4 not in cache:
-            cache[ipv4] = resolver(ipv4)
+        if ipv4 not in cache and ipv4 not in errors:
+            try:
+                cache[ipv4] = resolver(ipv4)
+            except LookupFailed as err:
+                errors[ipv4] = str(err)
+        if ipv4 in errors:
+            unmapped.append({"gua": gua, "mac": e["mac"], "dev": e["dev"],
+                             "v4": ipv4, "unresolved": True,
+                             "reason": f"name lookup for IPv4 {ipv4} failed: "
+                                       f"{errors[ipv4]}"})
+            continue
         name = cache[ipv4]
         if not name:
             unmapped.append({"gua": gua, "mac": e["mac"], "dev": e["dev"],
+                             "v4": ipv4, "no_ptr": True,
                              "reason": f"IPv4 {ipv4} has no PTR record"})
             continue
         name = name.rstrip(".")
@@ -327,6 +371,23 @@ def correlate(v6_entries, arp_map, cfg, resolver):
             continue
         observed[gua] = {"name": name, "mac": e["mac"], "v4": ipv4}
     return observed, unmapped
+
+
+def find_unresolved(observed, unmapped):
+    """Pick out the GUAs that are present but whose name we couldn't learn.
+
+    Args:
+        observed, unmapped: as returned by correlate().
+    Returns {gua: ipv4}. Non-empty means this run's view is incomplete.
+
+    Beyond explicit lookup failures: if devices were seen and not one
+    resolved, treat every 'no PTR' answer as a failure too. A resolver that
+    has lost our internal zone can answer NXDOMAIN rather than time out.
+    """
+    failed = {u["gua"]: u["v4"] for u in unmapped if u.get("unresolved")}
+    if not observed:
+        failed.update({u["gua"]: u["v4"] for u in unmapped if u.get("no_ptr")})
+    return failed
 
 
 # --- state + reconcile ----------------------------------------------------
@@ -395,7 +456,8 @@ def make_zone_reader(cfg, dig_bin):
     return read
 
 
-def reconcile(observed, state, grace_days, zone_reader, marker_enabled):
+def reconcile(observed, state, grace_days, zone_reader, marker_enabled,
+              unresolved=()):
     """Do-no-harm reconcile with marker-proven re-adoption.
 
     Admission gate (your words): a PTR is acted on iff **no PTR exists**
@@ -404,6 +466,11 @@ def reconcile(observed, state, grace_days, zone_reader, marker_enabled):
     the ledger, or, if the ledger was lost, proven by the tool's own TXT
     marker still present in the zone. It is never inferred from the PTR merely
     matching a name we would derive.
+
+    unresolved: GUAs seen on the network whose name lookup failed. They are
+    present, so their ledger last_seen is refreshed (else a long outage would
+    expire them the moment lookups recover). Any at all suppresses every reap
+    this run, because absence can't be trusted on a partial view.
 
     Returns (ops, preexisting, readopted, records):
       ops        - create / overwrite / reap, each server-guarded
@@ -455,8 +522,12 @@ def reconcile(observed, state, grace_days, zone_reader, marker_enabled):
             preexisting.append({"gua": gua, "ptr": ptr,
                                 "existing": z["ptr"], "would_set": name})
 
+    for gua in unresolved:
+        if gua in records:
+            records[gua]["last_seen"] = now
+
     # absent devices: reap past grace, guarded so we only delete our own record
-    for gua in list(records.keys()):
+    for gua in ([] if unresolved else list(records.keys())):
         if gua in observed:
             continue
         rec = records[gua]
@@ -535,23 +606,44 @@ def materialize_key(cfg):
     return (cfg["keyfile"] or None), False
 
 
+# The rcodes RFC 2136 assigns to failed prerequisites. nsupdate reports them
+# as "update failed: <rcode>".
+PREREQ_REFUSED = re.compile(
+    r"^update failed: (NXRRSET|YXRRSET|NXDOMAIN|YXDOMAIN)\b", re.MULTILINE)
+
+
+def prereq_refused(stderr):
+    """True iff nsupdate's stderr shows the server refused a prerequisite.
+
+    Anything else (timeout, unreachable, TSIG error, SERVFAIL, REFUSED) says
+    nothing about the record's content, so it is not evidence of divergence.
+    """
+    return bool(PREREQ_REFUSED.search(stderr))
+
+
 def apply_ops(ops, records, cfg, nsupdate_bin, key_path):
     """Apply each op as its own guarded transaction; update the ledger per
     outcome. A refused prerequisite means reality diverged from our model, so
     we RELINQUISH the record (drop it from the ledger) and report it — the
-    tool never fights another writer.
+    tool never fights another writer. Any other failure is DEFERRED: the
+    ledger keeps the record and the next run retries, still server-guarded.
 
-    Returns (applied, relinquished) where applied is the list of ops that
-    actually changed DNS (so each can be named) and relinquished lists ops the
-    server refused."""
+    Returns (applied, relinquished, deferred): applied is the list of ops that
+    actually changed DNS (so each can be named); the other two are lists of
+    (op, error text)."""
     now = time.time()
-    applied, relinquished = [], []
+    applied, relinquished, deferred = [], [], []
     for op in ops:
         args = [nsupdate_bin] + (["-k", key_path] if key_path else [])
         r = subprocess.run(args, input=op_nsupdate_script(op, cfg),
                            capture_output=True, text=True)
         ok = r.returncode == 0
         k = op["kind"]
+        if not ok and not prereq_refused(r.stderr):
+            deferred.append((op, r.stderr.strip()))
+            if k == "overwrite" and op["gua"] in records:
+                records[op["gua"]]["last_seen"] = now
+            continue
         if k == "create":
             if ok:
                 records[op["gua"]] = {
@@ -580,7 +672,7 @@ def apply_ops(ops, records, cfg, nsupdate_bin, key_path):
                 applied.append(op)
             else:
                 relinquished.append((op, r.stderr.strip()))
-    return applied, relinquished
+    return applied, relinquished, deferred
 
 
 # --- dry-run debug rendering (only used without --apply) ------------------
@@ -629,6 +721,9 @@ def render_debug_header(cfg, args, ip_bin, dig_bin, nsupdate_bin,
         f"create {counts['create']} overwrite {counts['overwrite']} "
         f"reap {counts['reap']} | re-adopt {counts['readopt']} | "
         f"pre-existing {counts['preexisting']} | unmapped {counts['unmapped']}",
+        f"#  lookups       : "
+        + (f"{counts['unresolved']} addresses unresolved — DELETIONS PAUSED"
+           if counts["unresolved"] else "ok"),
         "# " + "=" * 70,
     ]
     return "\n".join(L)
@@ -720,9 +815,12 @@ def run(args):
     arp_map = build_arp_map(v4)
     observed, unmapped = correlate(v6, arp_map, cfg, resolver)
 
+    unresolved = find_unresolved(observed, unmapped)
+
     state = load_state(cfg["state_path"])
     ops, preexisting, readopted, new_state = reconcile(
-        observed, state, cfg["grace_days"], zone_reader, cfg["marker_enabled"])
+        observed, state, cfg["grace_days"], zone_reader, cfg["marker_enabled"],
+        unresolved)
     records = new_state["records"]
 
     counts = {
@@ -733,6 +831,7 @@ def run(args):
         "readopt": len(readopted),
         "preexisting": len(preexisting),
         "unmapped": len(unmapped),
+        "unresolved": len(unresolved),
     }
 
     # ---------------- dry-run: rich debug document to stdout ----------------
@@ -790,6 +889,10 @@ def run(args):
     log.info(f"# observed {len(observed)} | create {counts['create']} "
              f"overwrite {counts['overwrite']} reap {counts['reap']} "
              f"| re-adopt {counts['readopt']} | pre-existing {counts['preexisting']}")
+    if unresolved:
+        log.warning(f"# LOOKUPS FAILED for {len(set(unresolved.values()))} IPv4 "
+                    f"address(es), leaving {len(unresolved)} IPv6 address(es) "
+                    f"unnamed — deletions paused this run")
     for p in preexisting:
         log.info(f"# pre-existing PTR, NOT managed: {p['gua']} -> '{p['existing']}'")
     for a in readopted:
@@ -797,8 +900,8 @@ def run(args):
 
     key_path, key_is_temp = materialize_key(cfg)
     try:
-        applied, relinquished = apply_ops(ops, records, cfg, nsupdate_bin,
-                                          key_path)
+        applied, relinquished, deferred = apply_ops(
+            ops, records, cfg, nsupdate_bin, key_path)
     finally:
         if key_is_temp and key_path and os.path.exists(key_path):
             try:
@@ -826,6 +929,11 @@ def run(args):
                     f"from our record (prerequisite failed) — left untouched, "
                     f"dropped from ledger. {err}")
 
+    for op, err in deferred:
+        log.warning(f"# DEFERRED {op['kind']} {op['gua']}: update did not go "
+                    f"through — ledger kept, will retry next run. "
+                    f"{' | '.join(err.splitlines())}")
+
     n_c = sum(o["kind"] == "create" for o in applied)
     n_o = sum(o["kind"] == "overwrite" for o in applied)
     n_r = sum(o["kind"] == "reap" for o in applied)
@@ -833,6 +941,8 @@ def run(args):
              f"{len(readopted)} re-adopted, {len(preexisting)} pre-existing "
              f"(untouched)"
              + (f", {len(relinquished)} relinquished" if relinquished else "")
+             + (f", {len(deferred)} deferred" if deferred else "")
+             + (", deletions paused" if unresolved else "")
              + f"; ledger now tracks {len(records)} records")
 
 
